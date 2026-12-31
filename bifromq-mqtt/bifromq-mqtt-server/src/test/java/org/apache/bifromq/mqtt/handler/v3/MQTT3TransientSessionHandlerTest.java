@@ -70,6 +70,7 @@ import static org.apache.bifromq.type.MQTTClientInfoConstants.MQTT_CLIENT_ID_KEY
 import static org.apache.bifromq.type.MQTTClientInfoConstants.MQTT_PROTOCOL_VER_KEY;
 import static org.apache.bifromq.type.MQTTClientInfoConstants.MQTT_TYPE_VALUE;
 import static org.apache.bifromq.type.MQTTClientInfoConstants.MQTT_USER_ID_KEY;
+import static org.apache.bifromq.type.MQTTClientInfoConstants.MQTT_CHANNEL_ID_KEY;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -113,6 +114,8 @@ import io.netty.util.ReferenceCountUtil;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -147,6 +150,7 @@ import org.apache.bifromq.plugin.eventcollector.mqttbroker.pushhandling.QoS1Push
 import org.apache.bifromq.plugin.eventcollector.mqttbroker.pushhandling.QoS2Confirmed;
 import org.apache.bifromq.plugin.eventcollector.mqttbroker.pushhandling.QoS2Dropped;
 import org.apache.bifromq.plugin.eventcollector.mqttbroker.pushhandling.QoS2PushError;
+import org.apache.bifromq.retain.rpc.proto.MatchReply;
 import org.apache.bifromq.type.ClientInfo;
 import org.apache.bifromq.type.Message;
 import org.apache.bifromq.type.QoS;
@@ -827,6 +831,95 @@ public class MQTT3TransientSessionHandlerTest extends BaseSessionHandlerTest {
         }
         verifyEventUnordered(MQTT_SESSION_START, QOS1_PUSHED, QOS1_PUSHED, QOS1_PUSHED, QOS1_CONFIRMED,
             QOS1_CONFIRMED, QOS1_CONFIRMED);
+    }
+
+    @Test
+    public void outdatedStoredValueIsDropped() {
+        CompletableFuture<MatchReply> matching = new CompletableFuture<>();
+        long incarnation = subscribeReadingStore(matching);
+        Message older = retained("1");
+        Message newer = retained("2");
+        deliver(incarnation, "publisher", newer);
+        deliver(incarnation, "publisher", stored(older));
+        // the publisher was connected again in between
+        deliver(incarnation, "lastConnection", stored(older));
+        // not older
+        deliver(incarnation, "publisher", stored(newer));
+        // published ones are never affected
+        deliver(incarnation, "other", older);
+        assertEquals(readPayloads(), List.of("2", "stored 2", "1"));
+
+        // nothing is kept once the store has been read
+        matching.complete(MatchReply.newBuilder().setResult(MatchReply.Result.OK).build());
+        channel.runPendingTasks();
+        assertTrue(channel.readOutbound() instanceof MqttSubAckMessage);
+        deliver(incarnation, "third", newer);
+        deliver(incarnation, "third", stored(older));
+        assertEquals(readPayloads(), List.of("2", "stored 1"));
+    }
+
+    @Test
+    public void outdatedStoredValueIsDroppedWhenPermissionTakesLonger() {
+        CompletableFuture<MatchReply> matching = new CompletableFuture<>();
+        long incarnation = subscribeReadingStore(matching);
+        CompletableFuture<CheckResult> permission = new CompletableFuture<>();
+        when(authProvider.checkPermission(any(), any())).thenReturn(permission);
+        Message older = retained("1");
+        deliver(incarnation, "publisher", retained("2"));
+        deliver(incarnation, "publisher", stored(older));
+        matching.complete(MatchReply.newBuilder().setResult(MatchReply.Result.OK).build());
+        channel.runPendingTasks();
+        assertTrue(channel.readOutbound() instanceof MqttSubAckMessage);
+
+        permission.complete(CheckResult.newBuilder().setGranted(Granted.getDefaultInstance()).build());
+        channel.runPendingTasks();
+        assertEquals(readPayloads(), List.of("2"));
+    }
+
+    private long subscribeReadingStore(CompletableFuture<MatchReply> matching) {
+        mockCheckPermission(true);
+        mockDistMatch(true);
+        when(retainClient.match(any())).thenReturn(matching);
+        channel.writeInbound(MQTTMessageUtils.qoSMqttSubMessages(new int[] {0}));
+        channel.runPendingTasks();
+        ArgumentCaptor<Long> incarnation = ArgumentCaptor.forClass(Long.class);
+        verify(localDistService).match(anyLong(), anyString(), incarnation.capture(), any());
+        verify(retainClient).match(any());
+        return incarnation.getValue();
+    }
+
+    private void deliver(long incarnation, String publisherChannel, Message message) {
+        transientSessionHandler.publish(TopicMessagePack.newBuilder().setTopic(topic)
+                .addMessage(TopicMessagePack.PublisherPack.newBuilder()
+                    .setPublisher(ClientInfo.newBuilder().putMetadata(MQTT_CHANNEL_ID_KEY, publisherChannel).build())
+                    .addMessage(message))
+                .build(),
+            Collections.singleton(new IMQTTTransientSession.MatchedTopicFilter("testTopic0", incarnation)));
+        channel.runPendingTasks();
+    }
+
+    private static Message retained(String value) {
+        return Message.newBuilder()
+            .setPayload(ByteString.copyFromUtf8(value))
+            .setTimestamp(HLC.INST.get())
+            .setIsRetain(true)
+            .build();
+    }
+
+    private static Message stored(Message message) {
+        return message.toBuilder()
+            .setPayload(ByteString.copyFromUtf8("stored " + message.getPayload().toStringUtf8()))
+            .setIsRetained(true)
+            .build();
+    }
+
+    private List<String> readPayloads() {
+        List<String> payloads = new ArrayList<>();
+        MqttPublishMessage message;
+        while ((message = channel.readOutbound()) != null) {
+            payloads.add(message.payload().toString(StandardCharsets.UTF_8));
+        }
+        return payloads;
     }
 
     @Test

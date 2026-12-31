@@ -30,6 +30,11 @@ import org.apache.bifromq.dist.worker.schema.cache.Matching;
 public interface ISubscriptionCache {
     CompletableFuture<Set<Matching>> get(String tenantId, String topic);
 
+    /**
+     * Like get, with every refresh requested before this call applied to the result.
+     */
+    CompletableFuture<Set<Matching>> getAfterRefresh(String tenantId, String topic);
+
     boolean isCached(String tenantId, List<String> filterLevels);
 
     void refresh(Map<String, RefreshEntriesTask> tenantRefreshTasks);

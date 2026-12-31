@@ -36,5 +36,10 @@ public interface ITenantRouteCache {
 
     CompletableFuture<Set<Matching>> getMatch(String topic, Boundary currentTenantRange);
 
+    /**
+     * Like getMatch, with every refresh requested before this call applied to the result.
+     */
+    CompletableFuture<Set<Matching>> getMatchAfterRefresh(String topic, Boundary currentTenantRange);
+
     void destroy();
 }

@@ -21,11 +21,13 @@ package org.apache.bifromq.dist.worker.cache.task;
 
 import java.util.NavigableMap;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import org.apache.bifromq.dist.worker.schema.cache.Matching;
 import org.apache.bifromq.type.RouteMatcher;
 
 public abstract class RefreshEntriesTask extends TenantRouteCacheTask {
     public final NavigableMap<RouteMatcher, Set<Matching>> routes;
+    public final CompletableFuture<Void> onApplied = new CompletableFuture<>();
 
     protected RefreshEntriesTask(NavigableMap<RouteMatcher, Set<Matching>> removed) {
         this.routes = removed;

@@ -40,6 +40,7 @@ import static org.testng.Assert.fail;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -74,6 +75,7 @@ import org.apache.bifromq.dist.worker.cache.task.RefreshEntriesTask;
 import org.apache.bifromq.dist.worker.cache.task.RemoveRoutesTask;
 import org.apache.bifromq.dist.worker.schema.KVSchemaUtil;
 import org.apache.bifromq.dist.worker.schema.cache.Matching;
+import org.apache.bifromq.type.Message;
 import org.apache.bifromq.type.TopicMessagePack;
 import org.apache.bifromq.util.BSUtil;
 import org.apache.bifromq.util.TopicUtil;
@@ -459,6 +461,23 @@ public class DistWorkerCoProcTest {
         // Check the result output
         BatchDistReply reply = result.getDistService().getBatchDist();
         assertEquals(reply.getReqId(), 789);
+    }
+
+    @Test
+    public void testQueryBatchDistRetained() {
+        ROCoProcInput roCoProcInput = ROCoProcInput.newBuilder().setDistService(DistServiceROCoProcInput.newBuilder()
+            .setBatchDist(BatchDistRequest.newBuilder().addDistPack(DistPack.newBuilder().setTenantId("tenant1")
+                .addMsgPack(TopicMessagePack.newBuilder().setTopic("topic1")
+                    .addMessage(TopicMessagePack.PublisherPack.newBuilder()
+                        .addMessage(Message.newBuilder().setIsRetain(true).build()).build()).build())
+                .build()).build()).build()).build();
+        when(routeCache.getAfterRefresh(eq("tenant1"), eq("topic1")))
+            .thenReturn(CompletableFuture.completedFuture(Collections.emptySet()));
+
+        distWorkerCoProc.query(roCoProcInput, reader).join();
+
+        verify(deliverExecutorGroup, times(1)).submit(eq("tenant1"), anySet(), any(TopicMessagePack.class));
+        verify(routeCache, never()).get(anyString(), anyString());
     }
 
     @SneakyThrows

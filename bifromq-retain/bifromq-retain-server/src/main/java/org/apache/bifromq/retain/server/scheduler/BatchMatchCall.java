@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bifromq.basehlc.HLC;
 import org.apache.bifromq.basekv.client.IBaseKVStoreClient;
@@ -45,6 +46,7 @@ import org.apache.bifromq.basekv.client.exception.BadVersionException;
 import org.apache.bifromq.basekv.client.exception.InternalErrorException;
 import org.apache.bifromq.basekv.client.exception.TryLaterException;
 import org.apache.bifromq.basekv.proto.Boundary;
+import org.apache.bifromq.basekv.store.proto.KVRangeROReply;
 import org.apache.bifromq.basekv.store.proto.KVRangeRORequest;
 import org.apache.bifromq.basekv.store.proto.ROCoProcInput;
 import org.apache.bifromq.baserpc.client.exception.ServerNotFoundException;
@@ -61,6 +63,7 @@ import org.apache.bifromq.retain.rpc.proto.RetainServiceROCoProcInput;
 
 @Slf4j
 class BatchMatchCall implements IBatchCall<MatchRetainedRequest, MatchRetainedResult, MatchCallBatcherKey> {
+    private static final long LINEARIZED_QUERY_TIMEOUT_MILLIS = 1000;
     private final MatchCallBatcherKey batcherKey;
     private final IBaseKVStoreClient retainStoreClient;
     private final ISettingProvider settingProvider;
@@ -168,25 +171,39 @@ class BatchMatchCall implements IBatchCall<MatchRetainedRequest, MatchRetainedRe
     }
 
     private CompletableFuture<BatchMatchReply> queryCoProc(BatchMatchRequest request, KVRangeSetting rangeSetting) {
+        KVRangeRORequest roRequest = KVRangeRORequest.newBuilder()
+            .setReqId(request.getReqId())
+            .setKvRangeId(rangeSetting.id())
+            .setVer(rangeSetting.ver())
+            .setRoCoProc(ROCoProcInput.newBuilder()
+                .setRetainService(RetainServiceROCoProcInput.newBuilder().setBatchMatch(request).build()).build())
+            .build();
+        // the leader has every message retained so far, a follower may still miss the latest ones
+        return retainStoreClient.linearizedQuery(rangeSetting.leader(), roRequest)
+            .orTimeout(LINEARIZED_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .thenApply(this::parse)
+            .handle((v, e) -> e == null ? CompletableFuture.completedFuture(v)
+                : queryAnyReplica(roRequest, rangeSetting))
+            .thenCompose(f -> f);
+    }
+
+    private CompletableFuture<BatchMatchReply> queryAnyReplica(KVRangeRORequest request, KVRangeSetting rangeSetting) {
         Optional<String> replica = rangeSetting.randomReplicaForQuery();
         if (replica.isEmpty()) {
             return CompletableFuture.failedFuture(new TryLaterException());
         }
-        return retainStoreClient.query(replica.get(),
-                KVRangeRORequest.newBuilder().setReqId(request.getReqId()).setKvRangeId(rangeSetting.id())
-                    .setVer(rangeSetting.ver()).setRoCoProc(ROCoProcInput.newBuilder()
-                        .setRetainService(RetainServiceROCoProcInput.newBuilder().setBatchMatch(request).build()).build())
-                    .build())
-            .thenApply(v -> {
-                switch (v.getCode()) {
-                    case Ok -> {
-                        return v.getRoCoProcResult().getRetainService().getBatchMatch();
-                    }
-                    case TryLater -> throw new TryLaterException();
-                    case BadVersion -> throw new BadVersionException();
-                    case BadRequest -> throw new BadRequestException();
-                    default -> throw new InternalErrorException();
-                }
-            });
+        return retainStoreClient.query(replica.get(), request).thenApply(this::parse);
+    }
+
+    private BatchMatchReply parse(KVRangeROReply reply) {
+        switch (reply.getCode()) {
+            case Ok -> {
+                return reply.getRoCoProcResult().getRetainService().getBatchMatch();
+            }
+            case TryLater -> throw new TryLaterException();
+            case BadVersion -> throw new BadVersionException();
+            case BadRequest -> throw new BadRequestException();
+            default -> throw new InternalErrorException();
+        }
     }
 }

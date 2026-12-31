@@ -102,6 +102,7 @@ import org.apache.bifromq.dist.worker.schema.cache.RouteDetail;
 import org.apache.bifromq.dist.worker.schema.cache.RouteDetailCache;
 import org.apache.bifromq.dist.worker.schema.cache.RouteGroupCache;
 import org.apache.bifromq.plugin.subbroker.CheckRequest;
+import org.apache.bifromq.type.Message;
 import org.apache.bifromq.type.RouteMatcher;
 import org.apache.bifromq.type.TopicMessagePack;
 import org.apache.bifromq.util.BSUtil;
@@ -565,7 +566,10 @@ class DistWorkerCoProc implements IKVRangeCoProc {
             for (TopicMessagePack topicMsgPack : distPack.getMsgPackList()) {
                 String topic = topicMsgPack.getTopic();
                 AtomicInteger fanout = topicFanouts.computeIfAbsent(topic, k -> new AtomicInteger());
-                distFutures.add(routeCache.get(tenantId, topic)
+                boolean retain = topicMsgPack.getMessageList().stream()
+                    .anyMatch(pack -> pack.getMessageList().stream().anyMatch(Message::getIsRetain));
+                distFutures.add(
+                    (retain ? routeCache.getAfterRefresh(tenantId, topic) : routeCache.get(tenantId, topic))
                     .thenAccept(routes -> {
                         deliverExecutorGroup.submit(tenantId, routes, topicMsgPack);
                         fanout.addAndGet(routes.size());

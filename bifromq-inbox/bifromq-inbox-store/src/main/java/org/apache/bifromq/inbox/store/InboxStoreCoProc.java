@@ -57,6 +57,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -164,6 +165,7 @@ import org.apache.bifromq.type.TopicMessagePack;
 
 @Slf4j
 final class InboxStoreCoProc implements IKVRangeCoProc {
+    private static final long RETAIN_BEFORE_DIST_TIMEOUT_MILLIS = 1000;
     private static final int UINT_MAX = 0xFFFFFFFF;
     private final IDistClient distClient;
     private final IRetainClient retainClient;
@@ -542,7 +544,7 @@ final class InboxStoreCoProc implements IKVRangeCoProc {
     private CompletableFuture<BatchSendLWTReply.Code> sendLWTAndExpireInbox(String tenantId,
                                                                             InboxMetadata metadata,
                                                                             long now) {
-        return sendLWT(tenantId, metadata, now)
+        return sendLWT(tenantId, metadata)
             .thenApply(v -> {
                 if (v == BatchSendLWTReply.Code.OK) {
                     if (Integer.compareUnsigned(metadata.getExpirySeconds(), UINT_MAX) == 0) {
@@ -562,12 +564,10 @@ final class InboxStoreCoProc implements IKVRangeCoProc {
             });
     }
 
-    private CompletableFuture<BatchSendLWTReply.Code> sendLWT(String tenantId, InboxMetadata metadata, long now) {
+    private CompletableFuture<BatchSendLWTReply.Code> sendLWT(String tenantId, InboxMetadata metadata) {
         long reqId = System.nanoTime();
         LWT lwt = metadata.getLwt();
         ClientInfo clientInfo = metadata.getClient();
-        CompletableFuture<PubResult> distLWTFuture = distClient.pub(reqId, lwt.getTopic(), lwt.getMessage()
-            .toBuilder().setTimestamp(now).build(), metadata.getClient());
         CompletableFuture<RetainReply.Result> retainLWTFuture;
         boolean willRetain = lwt.getMessage().getIsRetain();
         boolean retainEnabled = settingProvider.provide(RetainEnabled, tenantId);
@@ -633,6 +633,12 @@ final class InboxStoreCoProc implements IKVRangeCoProc {
         } else {
             retainLWTFuture = CompletableFuture.completedFuture(RetainReply.Result.RETAINED);
         }
+        // store first, then look up the routes, so that a new subscriber gets it one way or the other
+        CompletableFuture<PubResult> distLWTFuture = retainLWTFuture.thenApply(v -> v)
+            .completeOnTimeout(null, RETAIN_BEFORE_DIST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .handle((v, e) -> v)
+            .thenCompose(v -> distClient.pub(reqId, lwt.getTopic(), lwt.getMessage()
+                .toBuilder().setTimestamp(HLC.INST.get()).build(), metadata.getClient()));
         return CompletableFuture.allOf(distLWTFuture, retainLWTFuture)
             .thenApply(v -> {
                 PubResult distResult = distLWTFuture.join();

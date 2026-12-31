@@ -77,10 +77,12 @@ import io.netty.handler.codec.mqtt.MqttSubscribeMessage;
 import io.netty.handler.codec.mqtt.MqttTopicSubscription;
 import io.netty.handler.codec.mqtt.MqttUnsubscribeMessage;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -167,6 +169,7 @@ import org.apache.bifromq.util.UTF8Util;
 public abstract class MQTTSessionHandler extends MQTTMessageHandler implements IMQTTSession {
     protected static final boolean SANITY_CHECK = SanityCheckMqttUtf8String.INSTANCE.get();
     private static final double EMA_ALPHA = 0.15;
+    private static final long RETAIN_BEFORE_DIST_TIMEOUT_MILLIS = 1000;
     private static final int REDIRECT_CHECK_INTERVAL_SECONDS = ClientRedirectCheckIntervalSeconds.INSTANCE.get();
     protected final TenantSettings settings;
     protected final String userSessionId;
@@ -198,6 +201,8 @@ public abstract class MQTTSessionHandler extends MQTTMessageHandler implements I
     private ISessionRegistration sessionRegistration;
     private long lastActiveAtNanos;
     private ScheduledFuture<?> resendTask;
+    // topic -> the last publish of it, kept until it is on its way if it follows a message being stored
+    private final Map<String, CompletableFuture<Void>> pendingRetainPubs = new HashMap<>();
     private int receivingCount = 0;
     private ScheduledFuture<?> stallCheckTask;
 
@@ -1732,16 +1737,45 @@ public abstract class MQTTSessionHandler extends MQTTMessageHandler implements I
                 reqId, topic, message.getPubQoS(), message.getPayload().size());
         }
 
-        CompletableFuture<PubResult> distTask =
-            trackTask(sessionCtx.distClient.pub(reqId, topic, message, clientInfo), isLWT);
-        if (!message.getIsRetain()) {
+        CompletableFuture<Void> previous = pendingRetainPubs.get(topic);
+        if (previous == null && !message.getIsRetain()) {
             // Ensure continuation runs on the channel event loop
-            return distTask.thenApplyAsync(v -> v, ctx.executor());
-        } else {
-            CompletableFuture<RetainReply.Result> retainTask =
-                trackTask(retainMessage(reqId, topic, message, isLWT), isLWT);
-            return allOf(retainTask, distTask).thenApplyAsync(v -> distTask.join(), ctx.executor());
+            return trackTask(dist(reqId, topic, stamp(message)), isLWT).thenApplyAsync(v -> v, ctx.executor());
         }
+        CompletableFuture<CompletableFuture<PubResult>> sent = previous == null
+            ? storeAndDist(reqId, topic, stamp(message), isLWT)
+            : previous.copy().completeOnTimeout(null, RETAIN_BEFORE_DIST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .thenComposeAsync(v -> storeAndDist(reqId, topic, stamp(message), isLWT), ctx.executor());
+        CompletableFuture<Void> done = sent.handle((v, e) -> null);
+        pendingRetainPubs.put(topic, done);
+        done.thenRun(() -> pendingRetainPubs.remove(topic, done));
+        // a disconnect must not stop the message between being stored and being delivered
+        addBgTask(done);
+        return trackTask(sent.thenCompose(v -> v), isLWT).thenApplyAsync(v -> v, ctx.executor());
+    }
+
+    // Store first, then look up the routes. A subscriber adds its route first, then reads the store. So at least one
+    // sees the other. A store which fails or takes too long does not keep the message from the present subscribers.
+    // Completes once the message is on its way to them, which is when the next one of the topic may be stored.
+    private CompletableFuture<CompletableFuture<PubResult>> storeAndDist(long reqId, String topic, Message message,
+                                                                         boolean isLWT) {
+        if (!message.getIsRetain()) {
+            return CompletableFuture.completedFuture(dist(reqId, topic, message));
+        }
+        CompletableFuture<RetainReply.Result> retainTask = retainMessage(reqId, topic, message, isLWT);
+        return retainTask.copy()
+            .completeOnTimeout(null, RETAIN_BEFORE_DIST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .handleAsync((v, e) -> retainTask.thenCombine(dist(reqId, topic, message), (r, distResult) -> distResult),
+                ctx.executor());
+    }
+
+    private CompletableFuture<PubResult> dist(long reqId, String topic, Message message) {
+        return sessionCtx.distClient.pub(reqId, topic, message, clientInfo);
+    }
+
+    // Stamped when its turn comes, so that it is newer than the stored copy of the message before it on the topic.
+    private Message stamp(Message message) {
+        return message.toBuilder().setTimestamp(HLC.INST.get()).build();
     }
 
     private CompletableFuture<RetainReply.Result> retainMessage(long reqId, String topic, Message message,

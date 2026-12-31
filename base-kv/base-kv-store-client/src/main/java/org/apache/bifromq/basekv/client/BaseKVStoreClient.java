@@ -130,7 +130,7 @@ final class BaseKVStoreClient implements IBaseKVStoreClient {
     private final Subject<Map<String, String>> storeToServerSubject = BehaviorSubject.createDefault(emptyMap());
     private final Observable<ClusterInfo> clusterInfoObservable;
     // key: storeId
-    private final Map<String, List<IQueryPipeline>> lnrQueryPplns = Maps.newHashMap();
+    private volatile Map<String, List<IQueryPipeline>> lnrQueryPplns = Maps.newHashMap();
     private final AtomicReference<NavigableMap<Boundary, KVRangeSetting>> effectiveRouter =
         new AtomicReference<>(Collections.unmodifiableNavigableMap(new TreeMap<>(BoundaryUtil::compare)));
 
@@ -575,23 +575,32 @@ final class BaseKVStoreClient implements IBaseKVStoreClient {
     }
 
     private void refreshQueryPipelines(Set<String> allStoreIds) {
-        Map<String, List<IQueryPipeline>> nextQueryPplns = new HashMap<>();
         Map<String, List<IQueryPipeline>> currentQueryPplns = queryPplns;
-        for (String storeId : allStoreIds) {
-            if (currentQueryPplns.containsKey(storeId)) {
-                nextQueryPplns.put(storeId, currentQueryPplns.get(storeId));
-            } else {
-                List<IQueryPipeline> queryPipelines = new ArrayList<>(queryPipelinesPerStore);
-                IntStream.range(0, queryPipelinesPerStore)
-                    .forEach(i -> queryPipelines.add(createQueryPipeline(storeId)));
-                nextQueryPplns.put(storeId, queryPipelines);
-            }
-        }
-        queryPplns = nextQueryPplns;
+        Map<String, List<IQueryPipeline>> currentLnrQueryPplns = lnrQueryPplns;
+        queryPplns = nextQueryPipelines(currentQueryPplns, allStoreIds, false);
+        lnrQueryPplns = nextQueryPipelines(currentLnrQueryPplns, allStoreIds, true);
         // clear query pipelines targeting non-exist storeId;
         for (String storeId : Sets.difference(currentQueryPplns.keySet(), allStoreIds)) {
             currentQueryPplns.get(storeId).forEach(IQueryPipeline::close);
+            currentLnrQueryPplns.get(storeId).forEach(IQueryPipeline::close);
         }
+    }
+
+    private Map<String, List<IQueryPipeline>> nextQueryPipelines(Map<String, List<IQueryPipeline>> current,
+                                                                 Set<String> allStoreIds,
+                                                                 boolean linearized) {
+        Map<String, List<IQueryPipeline>> next = new HashMap<>();
+        for (String storeId : allStoreIds) {
+            if (current.containsKey(storeId)) {
+                next.put(storeId, current.get(storeId));
+            } else {
+                List<IQueryPipeline> queryPipelines = new ArrayList<>(queryPipelinesPerStore);
+                IntStream.range(0, queryPipelinesPerStore)
+                    .forEach(i -> queryPipelines.add(createQueryPipeline(storeId, linearized)));
+                next.put(storeId, queryPipelines);
+            }
+        }
+        return next;
     }
 
     private record ClusterInfo(Map<String, KVRangeStoreDescriptor> storeDescriptors,
