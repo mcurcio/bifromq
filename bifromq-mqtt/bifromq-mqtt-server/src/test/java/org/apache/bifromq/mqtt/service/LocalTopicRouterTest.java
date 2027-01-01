@@ -30,6 +30,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertTrue;
 
 import org.apache.bifromq.dist.client.IDistClient;
 import org.apache.bifromq.dist.client.MatchResult;
@@ -42,7 +44,9 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.testng.annotations.BeforeMethod;
@@ -279,5 +283,109 @@ public class LocalTopicRouterTest extends MockableTest {
                 .setMatcher(TopicUtil.from(topicFilter))
                 .build());
         assertFalse(localRoutes.isPresent());
+    }
+
+    @Test
+    public void addWhileLastRouteIsBeingRemoved() {
+        addWhileRemoving(removal -> removal.complete(UnmatchResult.OK), UnmatchResult.OK);
+    }
+
+    @Test
+    public void addWhileLastRouteIsBeingRemovedAndRemovalFails() {
+        addWhileRemoving(removal -> removal.completeExceptionally(new RuntimeException("unmatch failed")),
+            UnmatchResult.ERROR);
+    }
+
+    private void addWhileRemoving(Consumer<CompletableFuture<UnmatchResult>> endRemoval, UnmatchResult expected) {
+        String topicFilter = "topicFilter";
+        String tenantId = "tenantId";
+        // the same bucket for all three
+        String leaving = "0";
+        String arriving1 = null;
+        String arriving2 = null;
+        for (int i = 1, found = 0; found < 2; i++) {
+            String id = "c" + i;
+            if (Math.floorMod(id.hashCode(), TOPIC_FILTER_BUCKET_NUM)
+                == Math.floorMod(leaving.hashCode(), TOPIC_FILTER_BUCKET_NUM)) {
+                if (found++ == 0) {
+                    arriving1 = id;
+                } else {
+                    arriving2 = id;
+                }
+            }
+        }
+        ArgumentCaptor<String> receiverIds = ArgumentCaptor.forClass(String.class);
+        CompletableFuture<MatchResult> secondRoute = new CompletableFuture<>();
+        when(distClient.addRoute(anyLong(), anyString(), any(), receiverIds.capture(), anyString(), anyInt(),
+            anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(MatchResult.OK))
+            .thenReturn(secondRoute);
+        CompletableFuture<UnmatchResult> removal = new CompletableFuture<>();
+        when(distClient.removeRoute(anyLong(), anyString(), any(), anyString(), anyString(), anyInt(), anyLong()))
+            .thenReturn(removal)
+            .thenReturn(CompletableFuture.completedFuture(UnmatchResult.OK));
+
+        assertEquals(router.addTopicRoute(1, tenantId, topicFilter, 1L, leaving).join(), MatchResult.OK);
+        CompletableFuture<UnmatchResult> left = router.removeTopicRoute(2, tenantId, topicFilter, 1L, leaving);
+        CompletableFuture<MatchResult> added1 = router.addTopicRoute(3, tenantId, topicFilter, 1L, arriving1);
+        CompletableFuture<MatchResult> added2 = router.addTopicRoute(4, tenantId, topicFilter, 1L, arriving2);
+        // the new route is not asked for before the old one is gone
+        assertEquals(receiverIds.getAllValues().size(), 1);
+
+        endRemoval.accept(removal);
+        assertEquals(left.join(), expected);
+        assertFalse(added1.isDone());
+        secondRoute.complete(MatchResult.OK);
+        assertEquals(added1.join(), MatchResult.OK);
+        assertEquals(added2.join(), MatchResult.OK);
+
+        // both share one new route, which has its own receiver
+        assertEquals(receiverIds.getAllValues().size(), 2);
+        String receiverId = receiverIds.getAllValues().get(1);
+        assertNotEquals(receiverId, receiverIds.getAllValues().get(0));
+        MatchInfo matchInfo = MatchInfo.newBuilder()
+            .setReceiverId(receiverId)
+            .setMatcher(TopicUtil.from(topicFilter))
+            .build();
+        ILocalTopicRouter.ILocalRoutes routes = router.getTopicRoutes(tenantId, matchInfo).orElseThrow().join();
+        assertEquals(routes.localReceiverId(), receiverId);
+        assertEquals(routes.routesInfo().keySet(), Set.of(arriving1, arriving2));
+
+        // and it goes away with the last of them
+        router.removeTopicRoute(5, tenantId, topicFilter, 1L, arriving1).join();
+        assertTrue(router.getTopicRoutes(tenantId, matchInfo).isPresent());
+        router.removeTopicRoute(6, tenantId, topicFilter, 1L, arriving2).join();
+        assertFalse(router.getTopicRoutes(tenantId, matchInfo).isPresent());
+    }
+
+    @Test
+    public void leaveWhileNewRouteIsPending() {
+        String topicFilter = "topicFilter";
+        String tenantId = "tenantId";
+        String channelId = "channelId";
+        when(distClient.addRoute(anyLong(), anyString(), any(), anyString(), anyString(), anyInt(), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(MatchResult.OK));
+        CompletableFuture<UnmatchResult> removal = new CompletableFuture<>();
+        ArgumentCaptor<String> removed = ArgumentCaptor.forClass(String.class);
+        when(distClient.removeRoute(anyLong(), anyString(), any(), removed.capture(), anyString(), anyInt(),
+            anyLong()))
+            .thenReturn(removal)
+            .thenReturn(CompletableFuture.completedFuture(UnmatchResult.OK));
+
+        router.addTopicRoute(1, tenantId, topicFilter, 1L, channelId).join();
+        router.removeTopicRoute(2, tenantId, topicFilter, 1L, channelId);
+        CompletableFuture<MatchResult> added = router.addTopicRoute(3, tenantId, topicFilter, 2L, channelId);
+        CompletableFuture<UnmatchResult> left = router.removeTopicRoute(4, tenantId, topicFilter, 2L, channelId);
+        removal.complete(UnmatchResult.OK);
+
+        assertEquals(added.join(), MatchResult.OK);
+        assertEquals(left.join(), UnmatchResult.OK);
+        // both routes were removed, and nothing is left behind
+        assertEquals(removed.getAllValues().size(), 2);
+        assertNotEquals(removed.getAllValues().get(0), removed.getAllValues().get(1));
+        assertFalse(router.getTopicRoutes(tenantId, MatchInfo.newBuilder()
+            .setReceiverId(removed.getAllValues().get(1))
+            .setMatcher(TopicUtil.from(topicFilter))
+            .build()).isPresent());
     }
 }
