@@ -55,25 +55,20 @@ public class LocalTopicRouter implements ILocalTopicRouter {
         CompletableFuture<LocalRoutes> toReturn =
             routeMap.compute(new TopicFilter(tenantId, topicFilter, bucketId), (k, v) -> {
                 if (v == null || v.isCompletedExceptionally()) {
-                    LocalRoutes localRoutes = new LocalRoutes(k.bucketId);
-                    return distClient.addRoute(reqId,
-                            k.tenantId,
-                            TopicUtil.from(k.topicFilter),
-                            localRoutes.localReceiverId(),
-                            toDelivererKey(k.tenantId, localRoutes.localReceiverId(), serverId),
-                            0,
-                            localRoutes.incarnation())
-                        .thenApply(matchResult -> {
-                            if (matchResult == MatchResult.OK) {
-                                localRoutes.routesInfo.put(channelId, incarnation);
-                                return localRoutes;
-                            }
-                            throw new AddRouteException(matchResult);
-                        });
+                    return createTopicRoute(reqId, k, incarnation, channelId);
                 } else {
                     CompletableFuture<LocalRoutes> updated = new CompletableFuture<>();
                     v.whenComplete((routeList, e) -> {
-                        if (e != null) {
+                        if (e instanceof RemoveRouteException) {
+                            // the last subscriber left while this one was arriving, so the route it needs is gone now
+                            createTopicRoute(reqId, k, incarnation, channelId).whenComplete((created, t) -> {
+                                if (t != null) {
+                                    updated.completeExceptionally(t);
+                                } else {
+                                    updated.complete(created);
+                                }
+                            });
+                        } else if (e != null) {
                             updated.completeExceptionally(e);
                         } else {
                             routeList.routesInfo.put(channelId, incarnation);
@@ -122,12 +117,9 @@ public class LocalTopicRouter implements ILocalTopicRouter {
                                     0,
                                     localRoutes.incarnation())
                                 .whenComplete((unmatchResult, t) -> {
-                                    if (t != null) {
-                                        updated.completeExceptionally(t);
-                                    } else {
-                                        // we use exception to return the dist unmatch call result
-                                        updated.completeExceptionally(new RemoveRouteException(unmatchResult));
-                                    }
+                                    // we use exception to return the dist unmatch call result
+                                    updated.completeExceptionally(
+                                        new RemoveRouteException(t != null ? UnmatchResult.ERROR : unmatchResult));
                                 });
                         } else {
                             updated.complete(localRoutes);
@@ -162,6 +154,27 @@ public class LocalTopicRouter implements ILocalTopicRouter {
         CompletableFuture<? extends ILocalRoutes> routesFuture =
             routeMap.get(new TopicFilter(tenantId, matchInfo.getMatcher().getMqttTopicFilter(), bucketId));
         return Optional.ofNullable(routesFuture);
+    }
+
+    private CompletableFuture<LocalRoutes> createTopicRoute(long reqId,
+                                                            TopicFilter key,
+                                                            long incarnation,
+                                                            String channelId) {
+        LocalRoutes localRoutes = new LocalRoutes(key.bucketId);
+        return distClient.addRoute(reqId,
+                key.tenantId,
+                TopicUtil.from(key.topicFilter),
+                localRoutes.localReceiverId(),
+                toDelivererKey(key.tenantId, localRoutes.localReceiverId(), serverId),
+                0,
+                localRoutes.incarnation())
+            .thenApply(matchResult -> {
+                if (matchResult == MatchResult.OK) {
+                    localRoutes.routesInfo.put(channelId, incarnation);
+                    return localRoutes;
+                }
+                throw new AddRouteException(matchResult);
+            });
     }
 
     private int topicFilterBucketId(String key) {
