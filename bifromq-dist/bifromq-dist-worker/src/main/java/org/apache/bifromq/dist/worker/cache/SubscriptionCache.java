@@ -108,10 +108,17 @@ public class SubscriptionCache implements ISubscriptionCache {
 
     @Override
     public CompletableFuture<Set<Matching>> get(String tenantId, String topic) {
-        ITenantRouteCache routesCache = tenantCache.get(refreshExpiry(tenantId));
+        return tenantCache.get(refreshExpiry(tenantId)).getMatch(topic, tenantBoundary(tenantId));
+    }
+
+    @Override
+    public CompletableFuture<Set<Matching>> getAfterRefresh(String tenantId, String topic) {
+        return tenantCache.get(refreshExpiry(tenantId)).getMatchAfterRefresh(topic, tenantBoundary(tenantId));
+    }
+
+    private Boundary tenantBoundary(String tenantId) {
         ByteString tenantStartKey = tenantBeginKey(tenantId);
-        Boundary tenantBoundary = intersect(toBoundary(tenantStartKey, upperBound(tenantStartKey)), boundary);
-        return routesCache.getMatch(topic, tenantBoundary);
+        return intersect(toBoundary(tenantStartKey, upperBound(tenantStartKey)), boundary);
     }
 
     @Override

@@ -43,7 +43,9 @@ import io.micrometer.core.instrument.Timer;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.mqtt.MqttMessage;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -99,6 +101,9 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
         MaxActiveDedupChannels.INSTANCE.get(),
         MaxActiveDedupTopicsPerChannel.INSTANCE.get()
     );
+    // topic -> timestamp of the newest message to be retained received live, kept while stored messages are being read
+    private final Map<String, Long> newestRetains = new HashMap<>();
+    private int retainMatching = 0;
     private long nextSendSeq = 0;
     private long msgSeqNo = 0;
     private AtomicLong subNumGauge;
@@ -240,6 +245,8 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
                                                                  String topicFilter,
                                                                  TopicFilterOption option) {
         String tenantId = clientInfo().getTenantId();
+        retainMatching++;
+        // a stored message is delivered before the match is answered
         return sessionCtx.retainClient.match(MatchRequest.newBuilder()
             .setReqId(reqId)
             .setTenantId(tenantId)
@@ -252,7 +259,12 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
             .setDelivererKey(toDelivererKey(tenantId, globalize(channelId()), sessionCtx.serverId))
             .setBrokerId(0)
             .setLimit(settings.retainMatchLimit)
-            .build());
+            .build())
+            .whenCompleteAsync((v, e) -> {
+                if (--retainMatching == 0) {
+                    newestRetains.clear();
+                }
+            }, ctx.executor());
     }
 
     @Override
@@ -358,11 +370,13 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
             topicFilterAndPermissions.add(new TopicFilterAndPermission(mtf.topicFilter(), opt, f));
         }
 
+        // in the order received, whatever the permission check takes
+        Set<Message> outdated = outdatedRetained(topicMsgPack);
         CompletableFuture.allOf(checkPermissionFutures)
             .thenAccept(v -> {
                 for (TopicMessagePack.PublisherPack publisherPack : topicMsgPack.getMessageList()) {
                     publish(topicMsgPack.getTopic(), publisherPack.getPublisher(), publisherPack.getMessageList(),
-                        topicFilterAndPermissions);
+                        topicFilterAndPermissions, outdated);
                 }
             });
     }
@@ -370,7 +384,8 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
     private void publish(String topic,
                          ClientInfo publisher,
                          List<Message> messages,
-                         List<TopicFilterAndPermission> topicFilterAndPermissions) {
+                         List<TopicFilterAndPermission> topicFilterAndPermissions,
+                         Set<Message> outdated) {
         AtomicInteger totalMsgBytesSize = new AtomicInteger();
         long now = HLC.INST.get();
         boolean flush = false;
@@ -379,7 +394,8 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
             for (TopicFilterAndPermission tfp : topicFilterAndPermissions) {
                 RoutedMessage subMsg = new RoutedMessage(topic, message, publisher, tfp.topicFilter, tfp.option, now,
                     tfp.permissionCheckFuture.join().hasGranted(),
-                    isDuplicateMessage(topic, publisher, message, dedupCache));
+                    isDuplicateMessage(topic, publisher, message, dedupCache)
+                        || outdated.contains(message));
                 logInternalLatency(subMsg);
                 if (subMsg.qos() == QoS.AT_MOST_ONCE) {
                     sendQoS0SubMessage(subMsg);
@@ -418,6 +434,27 @@ public abstract class MQTTTransientSessionHandler extends MQTTSessionHandler imp
         }
         memUsage.addAndGet(totalMsgBytesSize.get());
         send(flush);
+    }
+
+    // The stored messages of the pack which have been replaced by a newer one received live before them.
+    private Set<Message> outdatedRetained(TopicMessagePack topicMsgPack) {
+        if (retainMatching == 0) {
+            return Collections.emptySet();
+        }
+        String topic = topicMsgPack.getTopic();
+        Set<Message> outdated = new HashSet<>();
+        for (TopicMessagePack.PublisherPack publisherPack : topicMsgPack.getMessageList()) {
+            for (Message message : publisherPack.getMessageList()) {
+                if (message.getIsRetained()) {
+                    if (newestRetains.getOrDefault(topic, 0L) > message.getTimestamp()) {
+                        outdated.add(message);
+                    }
+                } else if (message.getIsRetain()) {
+                    newestRetains.merge(topic, message.getTimestamp(), Math::max);
+                }
+            }
+        }
+        return outdated;
     }
 
     private void send(boolean flushNeeded) {

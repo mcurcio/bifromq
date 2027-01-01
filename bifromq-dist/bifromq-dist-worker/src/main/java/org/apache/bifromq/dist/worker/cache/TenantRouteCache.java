@@ -32,12 +32,14 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import com.github.benmanes.caffeine.cache.Weigher;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bifromq.basekv.proto.Boundary;
@@ -62,6 +64,7 @@ import org.jspecify.annotations.NonNull;
 
 @Slf4j
 class TenantRouteCache implements ITenantRouteCache {
+    private static final long REFRESH_TIMEOUT_MILLIS = 1000;
     private final String tenantId;
     private final ISettingProvider settingProvider;
     private final ITenantRouteMatcher matcher;
@@ -278,6 +281,7 @@ class TenantRouteCache implements ITenantRouteCache {
                                 // do nothing
                             }
                         }
+                        ((RefreshEntriesTask) task).onApplied.complete(null);
                     }
                 }
                 default -> {
@@ -297,6 +301,16 @@ class TenantRouteCache implements ITenantRouteCache {
     @Override
     public CompletableFuture<Set<Matching>> getMatch(String topic, Boundary currentTenantRange) {
         return routesCache.get(new RouteCacheKey(topic, currentTenantRange)).thenApply(IMatchedRoutes::routes);
+    }
+
+    @Override
+    public CompletableFuture<Set<Matching>> getMatchAfterRefresh(String topic, Boundary currentTenantRange) {
+        // tasks are applied in order, so an empty one tells when those before it are done
+        AddRoutesTask marker = AddRoutesTask.of(Collections.emptyNavigableMap());
+        submitCacheTask(marker);
+        return marker.onApplied
+            .completeOnTimeout(null, REFRESH_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .thenCompose(v -> getMatch(topic, currentTenantRange));
     }
 
     @Override

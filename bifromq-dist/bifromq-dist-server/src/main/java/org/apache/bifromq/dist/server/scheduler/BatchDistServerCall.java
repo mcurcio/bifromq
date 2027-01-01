@@ -20,10 +20,16 @@
 package org.apache.bifromq.dist.server.scheduler;
 
 import static org.apache.bifromq.base.util.CompletableFutureUtil.unwrap;
+import static org.apache.bifromq.basekv.client.KVRangeRouterUtil.findByBoundary;
+import static org.apache.bifromq.basekv.utils.BoundaryUtil.toBoundary;
+import static org.apache.bifromq.basekv.utils.BoundaryUtil.upperBound;
+import static org.apache.bifromq.dist.worker.schema.KVSchemaUtil.tenantBeginKey;
 
 import com.google.common.collect.Iterables;
+import com.google.protobuf.ByteString;
 import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,6 +40,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bifromq.basekv.client.IBaseKVStoreClient;
@@ -58,6 +65,7 @@ import org.apache.bifromq.type.TopicMessagePack;
 
 @Slf4j
 class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey> {
+    private static final long CATCH_UP_TIMEOUT_MILLIS = 1000;
     private final IBaseKVStoreClient distWorkerClient;
     private final DistServerCallBatcherKey batcherKey;
     private final String orderKey;
@@ -65,6 +73,8 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
     private Queue<ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey>> tasks =
         new ArrayDeque<>();
     private Map<String, Map<ClientInfo, Iterable<Message>>> batch = new HashMap<>(128);
+    // topic packs carrying a message to be retained, which must reach every route added before it was stored
+    private Map<String, Map<ClientInfo, Iterable<Message>>> retainBatch = new HashMap<>();
 
     BatchDistServerCall(IBaseKVStoreClient distWorkerClient,
                         DistServerCallBatcherKey batcherKey,
@@ -79,7 +89,8 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
     public void add(ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey> callTask) {
         tasks.add(callTask);
         callTask.call().publisherMessagePacks().forEach(publisherMsgPack -> publisherMsgPack.getMessagePackList()
-            .forEach(topicMsgs -> batch.computeIfAbsent(topicMsgs.getTopic(), k -> new HashMap<>())
+            .forEach(topicMsgs -> (hasRetain(topicMsgs) ? retainBatch : batch)
+                .computeIfAbsent(topicMsgs.getTopic(), k -> new HashMap<>())
                 .compute(publisherMsgPack.getPublisher(), (k, v) -> {
                     if (v == null) {
                         v = topicMsgs.getMessageList();
@@ -95,38 +106,66 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
         if (abort) {
             tasks = new ArrayDeque<>();
             batch = new HashMap<>(128);
+            retainBatch = new HashMap<>();
         } else {
             batch.clear();
+            retainBatch.clear();
         }
     }
 
     @Override
     public CompletableFuture<Void> execute() {
-        return execute(tasks, batch);
+        return execute(tasks, batch, retainBatch);
     }
 
     private CompletableFuture<Void> execute(
         Queue<ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey>> tasks,
-        Map<String, Map<ClientInfo, Iterable<Message>>> batch) {
-        Map<KVRangeSetting, Set<String>> topicsByRange = rangeLookup(batch);
-        if (topicsByRange.isEmpty()) {
-            // no candidate range
+        Map<String, Map<ClientInfo, Iterable<Message>>> batch,
+        Map<String, Map<ClientInfo, Iterable<Message>>> retainBatch) {
+        CompletableFuture<Map<String, Integer>> fanOuts = parallelDist(rangeLookup(batch), batch, false);
+        CompletableFuture<Map<String, Integer>> retainFanOuts =
+            parallelDist(allRanges(retainBatch), retainBatch, true);
+        // a call without a message to be retained does not wait for those with one in the same batch
+        Queue<ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey>> retainTasks =
+            new ArrayDeque<>();
+        return fanOuts.thenAccept(fanOutByTopic -> {
             ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey> task;
             while ((task = tasks.poll()) != null) {
-                Map<String, Integer> fanOutResult = new HashMap<>();
-                task.call().publisherMessagePacks().forEach(clientMessagePack -> clientMessagePack.getMessagePackList()
-                    .forEach(topicMessagePack -> fanOutResult.put(topicMessagePack.getTopic(), 0)));
-                task.resultPromise().complete(fanOutResult);
+                if (hasRetain(task.call())) {
+                    retainTasks.add(task);
+                } else {
+                    complete(task, fanOutByTopic, Collections.emptyMap());
+                }
             }
-            return CompletableFuture.completedFuture(null);
-        } else {
-            return parallelDist(topicsByRange, tasks, batch);
-        }
+        }).thenAcceptBoth(retainFanOuts, (v, retainFanOutByTopic) ->
+            retainTasks.forEach(task -> complete(task, fanOuts.join(), retainFanOutByTopic)));
     }
 
-    private CompletableFuture<Void> parallelDist(Map<KVRangeSetting, Set<String>> topicsByRange,
-                                                 Queue<ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey>> tasks,
-                                                 Map<String, Map<ClientInfo, Iterable<Message>>> batch) {
+    private static void complete(ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey> task,
+                                 Map<String, Integer> fanOutByTopic,
+                                 Map<String, Integer> retainFanOutByTopic) {
+        Map<String, Integer> fanOutResult = new HashMap<>();
+        task.call().publisherMessagePacks().forEach(clientMsgPack -> clientMsgPack.getMessagePackList()
+            .forEach(topicMsgPack -> fanOutResult.merge(topicMsgPack.getTopic(),
+                (hasRetain(topicMsgPack) ? retainFanOutByTopic : fanOutByTopic)
+                    .getOrDefault(topicMsgPack.getTopic(), 0),
+                // a failure wins
+                (a, b) -> a < 0 || b < 0 ? Math.min(a, b) : Math.max(a, b))));
+        task.resultPromise().complete(fanOutResult);
+    }
+
+    private static boolean hasRetain(TenantPubRequest request) {
+        return request.publisherMessagePacks().stream()
+            .anyMatch(pack -> pack.getMessagePackList().stream().anyMatch(BatchDistServerCall::hasRetain));
+    }
+
+    private static boolean hasRetain(PublisherMessagePack.TopicPack topicPack) {
+        return topicPack.getMessageList().stream().anyMatch(Message::getIsRetain);
+    }
+
+    private CompletableFuture<Map<String, Integer>> parallelDist(Map<KVRangeSetting, Set<String>> topicsByRange,
+                                                                 Map<String, Map<ClientInfo, Iterable<Message>>> batch,
+                                                                 boolean catchUp) {
         long reqId = System.nanoTime();
         Collection<ReplicaBatch> replicaBatches = replicaSelect(topicsByRange, batch);
         Map<CompletableFuture<KVRangeROReply>, ReplicaBatch> rangeQueryReplies = replicaBatches.stream()
@@ -154,16 +193,19 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
                     return CompletableFuture.completedFuture(
                         KVRangeROReply.newBuilder().setReqId(reqId).setCode(ReplyCode.TryLater).build());
                 }
-                return distWorkerClient.query(rangeReplica.storeId, KVRangeRORequest.newBuilder()
-                        .setReqId(reqId)
-                        .setVer(rangeReplica.ver)
-                        .setKvRangeId(rangeReplica.id)
-                        .setRoCoProc(ROCoProcInput.newBuilder()
-                            .setDistService(DistServiceROCoProcInput.newBuilder()
-                                .setBatchDist(batchDistBuilder.build())
-                                .build())
+                KVRangeRORequest request = KVRangeRORequest.newBuilder()
+                    .setReqId(reqId)
+                    .setVer(rangeReplica.ver)
+                    .setKvRangeId(rangeReplica.id)
+                    .setRoCoProc(ROCoProcInput.newBuilder()
+                        .setDistService(DistServiceROCoProcInput.newBuilder()
+                            .setBatchDist(batchDistBuilder.build())
                             .build())
-                        .build(), orderKey)
+                        .build())
+                    .build();
+                return (catchUp ? catchUp(rangeReplica).thenCompose(
+                    v -> distWorkerClient.query(rangeReplica.storeId, request, orderKey))
+                    : distWorkerClient.query(rangeReplica.storeId, request, orderKey))
                     .exceptionally(unwrap(e -> {
                         if (e instanceof ServerNotFoundException) {
                             // map server not found to try later
@@ -176,7 +218,7 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
                     }));
             }, replicaBatch -> replicaBatch));
         return CompletableFuture.allOf(rangeQueryReplies.keySet().toArray(new CompletableFuture[0]))
-            .thenAccept(v -> {
+            .thenApply(v -> {
                 Map<String, Integer> allFanOutByTopic = new HashMap<>();
                 for (CompletableFuture<KVRangeROReply> replyFuture : rangeQueryReplies.keySet()) {
                     ReplicaBatch replicaBatch = rangeQueryReplies.get(replyFuture);
@@ -216,18 +258,32 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
                         }
                     }
                 }
-                ICallTask<TenantPubRequest, Map<String, Integer>, DistServerCallBatcherKey> task;
-                while ((task = tasks.poll()) != null) {
-                    Map<String, Integer> fanOutResult = new HashMap<>();
-                    for (PublisherMessagePack clientMsgPack : task.call().publisherMessagePacks()) {
-                        for (PublisherMessagePack.TopicPack topicMsgPack : clientMsgPack.getMessagePackList()) {
-                            int fanOut = allFanOutByTopic.getOrDefault(topicMsgPack.getTopic(), 0);
-                            fanOutResult.put(topicMsgPack.getTopic(), fanOut);
-                        }
-                    }
-                    task.resultPromise().complete(fanOutResult);
-                }
+                return allFanOutByTopic;
             });
+    }
+
+    // Wait until the replica has applied everything committed to the range so far. If that fails, it is queried as is.
+    private CompletableFuture<Void> catchUp(KVRangeReplica replica) {
+        return distWorkerClient.linearizedQuery(replica.storeId, KVRangeRORequest.newBuilder()
+                .setReqId(System.nanoTime())
+                .setVer(replica.ver)
+                .setKvRangeId(replica.id)
+                .setExistKey(replica.startKey)
+                .build(), orderKey)
+            .orTimeout(CATCH_UP_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            .handle((v, e) -> null);
+    }
+
+    // Facts of a range arrive later than its routes, so none of the tenant's ranges is ruled out by them.
+    private Map<KVRangeSetting, Set<String>> allRanges(Map<String, Map<ClientInfo, Iterable<Message>>> batch) {
+        Map<KVRangeSetting, Set<String>> topicsByRange = new HashMap<>();
+        if (!batch.isEmpty()) {
+            ByteString tenantStartKey = tenantBeginKey(batcherKey.tenantId());
+            findByBoundary(toBoundary(tenantStartKey, upperBound(tenantStartKey)),
+                distWorkerClient.latestEffectiveRouter())
+                .forEach(range -> topicsByRange.put(range, batch.keySet()));
+        }
+        return topicsByRange;
     }
 
     private Map<KVRangeSetting, Set<String>> rangeLookup(Map<String, Map<ClientInfo, Iterable<Message>>> batch) {
@@ -253,7 +309,8 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
             Optional<String> inProcReplica = rangeSetting.inProcQueryReadyReplica();
             if (inProcReplica.isPresent()) {
                 // build-in or single replica
-                KVRangeReplica replica = new KVRangeReplica(rangeSetting.id(), rangeSetting.ver(), inProcReplica.get());
+                KVRangeReplica replica = new KVRangeReplica(rangeSetting.id(), rangeSetting.ver(),
+                    rangeSetting.boundary().getStartKey(), inProcReplica.get());
                 batchByReplica.put(replica, new ReplicaBatch(replica, rangeBatch));
             } else {
                 for (String topic : rangeBatch.keySet()) {
@@ -262,7 +319,7 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
                     // replica bind
                     Optional<String> replicaStore = rangeSetting.getQueryReadyReplica(replicaSeq);
                     KVRangeReplica replica = new KVRangeReplica(rangeSetting.id(), rangeSetting.ver(),
-                        replicaStore.orElse(null));
+                        rangeSetting.boundary().getStartKey(), replicaStore.orElse(null));
                     batchByReplica.computeIfAbsent(replica, k -> new ReplicaBatch(replica, new HashMap<>()))
                         .msgBatch.put(topic, rangeBatch.get(topic));
                 }
@@ -271,7 +328,7 @@ class BatchDistServerCall implements IBatchCall<TenantPubRequest, Map<String, In
         return batchByReplica.values();
     }
 
-    private record KVRangeReplica(KVRangeId id, long ver, String storeId) {
+    private record KVRangeReplica(KVRangeId id, long ver, ByteString startKey, String storeId) {
     }
 
     private record ReplicaBatch(KVRangeReplica replica, Map<String, Map<ClientInfo, Iterable<Message>>> msgBatch) {

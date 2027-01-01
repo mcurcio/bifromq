@@ -31,6 +31,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
 
 import com.google.protobuf.ByteString;
 import io.grpc.MethodDescriptor;
@@ -132,6 +133,49 @@ public class BaseKVStoreClientTest {
         }
     }
 
+    @Test
+    public void linearizedQueryUsesLinearizedMethod() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.landscape.onNext(Map.of(
+                STORE_A, store(STORE_A, 1, Leader, Leader),
+                STORE_B, store(STORE_B, 1, Follower, Follower)));
+            KVRangeRORequest request = KVRangeRORequest.newBuilder().setReqId(1).setKvRangeId(RANGE_1).build();
+            await().atMost(Duration.ofSeconds(3)).ignoreException(ExecutionException.class).untilAsserted(() ->
+                assertEquals(fixture.client.linearizedQuery(STORE_A, request, "order")
+                    .get(1, TimeUnit.SECONDS).getCode(), ReplyCode.Ok));
+            assertEquals(fixture.client.linearizedQuery(STORE_B, request)
+                .get(1, TimeUnit.SECONDS).getCode(), ReplyCode.Ok);
+            assertEquals(fixture.first.linearizedQueries.get(), 1);
+            assertEquals(fixture.second.linearizedQueries.get(), 1);
+            assertEquals(fixture.first.queries.get(), 0);
+
+            assertEquals(fixture.client.query(STORE_A, request).get(1, TimeUnit.SECONDS).getCode(), ReplyCode.Ok);
+            assertEquals(fixture.first.queries.get(), 1);
+            assertEquals(fixture.first.linearizedQueries.get(), 1);
+        }
+    }
+
+    @Test
+    public void linearizedQueryFailsAfterStoreLeft() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.landscape.onNext(Map.of(
+                STORE_A, store(STORE_A, 1, Leader, Leader),
+                STORE_B, store(STORE_B, 1, Follower, Follower)));
+            KVRangeRORequest request = KVRangeRORequest.newBuilder().setReqId(1).setKvRangeId(RANGE_1).build();
+            await().atMost(Duration.ofSeconds(3)).ignoreException(ExecutionException.class).untilAsserted(() ->
+                assertEquals(fixture.client.linearizedQuery(STORE_B, request)
+                    .get(1, TimeUnit.SECONDS).getCode(), ReplyCode.Ok));
+
+            fixture.endpoints.onNext(Set.of(fixture.first.endpoint()));
+            fixture.landscape.onNext(Map.of(STORE_A, store(STORE_A, 2, Leader, Leader)));
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                assertThrows(ExecutionException.class,
+                    () -> fixture.client.linearizedQuery(STORE_B, request).get(1, TimeUnit.SECONDS)));
+            assertEquals(fixture.client.linearizedQuery(STORE_A, request)
+                .get(1, TimeUnit.SECONDS).getCode(), ReplyCode.Ok);
+        }
+    }
+
     private static KVRangeStoreDescriptor store(String id, long version,
                                                 RaftNodeStatus firstRole, RaftNodeStatus secondRole) {
         return KVRangeStoreDescriptor.newBuilder().setId(id).setHlc(version)
@@ -197,6 +241,8 @@ public class BaseKVStoreClientTest {
         private final Server server;
         private final AtomicInteger activeMutations = new AtomicInteger();
         private final AtomicInteger openedMutations = new AtomicInteger();
+        private final AtomicInteger queries = new AtomicInteger();
+        private final AtomicInteger linearizedQueries = new AtomicInteger();
 
         private Store(String id) throws IOException {
             this.id = id;
@@ -209,7 +255,8 @@ public class BaseKVStoreClientTest {
                 List.of(getQueryMethod(), getLinearizedQueryMethod())) {
                 service.addMethod(bluePrint.<KVRangeRORequest, KVRangeROReply>methodDesc(
                     toScopedFullMethodName(CLUSTER_ID, method.getFullMethodName())),
-                    ServerCalls.asyncBidiStreamingCall(Store::queryObserver));
+                    ServerCalls.asyncBidiStreamingCall(responder -> queryObserver(responder,
+                        method == getLinearizedQueryMethod() ? linearizedQueries : queries)));
             }
             serverName = InProcessServerBuilder.generateName();
             server = InProcessServerBuilder.forName(serverName).directExecutor()
@@ -244,10 +291,12 @@ public class BaseKVStoreClientTest {
             };
         }
 
-        private static StreamObserver<KVRangeRORequest> queryObserver(StreamObserver<KVRangeROReply> responder) {
+        private static StreamObserver<KVRangeRORequest> queryObserver(StreamObserver<KVRangeROReply> responder,
+                                                                      AtomicInteger counter) {
             return new StreamObserver<>() {
                 @Override
                 public void onNext(KVRangeRORequest request) {
+                    counter.incrementAndGet();
                     responder.onNext(KVRangeROReply.newBuilder().setReqId(request.getReqId())
                         .setCode(ReplyCode.Ok).build());
                 }

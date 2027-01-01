@@ -27,6 +27,7 @@ import static org.apache.bifromq.dist.worker.schema.cache.Matchings.unorderedGro
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -50,6 +51,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.bifromq.basekv.proto.KVRangeId;
 import org.apache.bifromq.basekv.utils.KVRangeIdUtil;
@@ -288,6 +290,49 @@ public class TenantRouteCacheTest extends MeterTest {
 
         await().atMost(Duration.ofSeconds(5))
             .until(() -> cache.getMatch(TOPIC, FULL_BOUNDARY).join().contains(newNormal));
+    }
+
+    @Test
+    public void matchAfterRefreshHasRoutesAddedBefore() throws Exception {
+        executorToShutdown = Executors.newSingleThreadExecutor();
+        TenantRouteCache cache = newCache(executorToShutdown);
+        NormalMatching existing = normalMatching(TENANT_ID, TOPIC, 1, "receiverA", "delivererA", 1);
+        IMatchedRoutes matchedRoutes = mockRoutesWithBackingSet(10, 5, Set.of(existing));
+        when(settingProvider.provide(eq(Setting.MaxPersistentFanout), eq(TENANT_ID))).thenReturn(10);
+        when(settingProvider.provide(eq(Setting.MaxGroupFanout), eq(TENANT_ID))).thenReturn(5);
+        when(matcher.matchAll(eq(Set.of(TOPIC)), eq(10), eq(5))).thenReturn(Map.of(TOPIC, matchedRoutes));
+        assertEquals(cache.getMatch(TOPIC, FULL_BOUNDARY).join(), Set.of(existing));
+
+        CountDownLatch allowRefresh = new CountDownLatch(1);
+        executorToShutdown.execute(() -> awaitUninterruptibly(allowRefresh));
+        NormalMatching added = normalMatching(TENANT_ID, TOPIC, 1, "receiverB", "delivererB", 2);
+        NavigableMap<RouteMatcher, Set<Matching>> additions = new TreeMap<>(Comparators.RouteMatcherComparator);
+        additions.put(added.matcher, Set.of(added));
+        cache.refresh(AddRoutesTask.of(additions));
+
+        CompletableFuture<Set<Matching>> match = cache.getMatchAfterRefresh(TOPIC, FULL_BOUNDARY);
+        assertFalse(match.isDone());
+        allowRefresh.countDown();
+        assertEquals(match.get(5, TimeUnit.SECONDS), Set.of(existing, added));
+    }
+
+    @Test
+    public void matchAfterRefreshDoesNotWaitForever() throws Exception {
+        NormalMatching existing = normalMatching(TENANT_ID, TOPIC, 1, "receiverA", "delivererA", 1);
+        IMatchedRoutes matchedRoutes = mockRoutesWithBackingSet(10, 5, Set.of(existing));
+        when(settingProvider.provide(eq(Setting.MaxPersistentFanout), eq(TENANT_ID))).thenReturn(10);
+        when(settingProvider.provide(eq(Setting.MaxGroupFanout), eq(TENANT_ID))).thenReturn(5);
+        when(matcher.matchAll(eq(Set.of(TOPIC)), eq(10), eq(5))).thenReturn(Map.of(TOPIC, matchedRoutes));
+        AtomicBoolean stuck = new AtomicBoolean();
+        TenantRouteCache cache = newCache(task -> {
+            if (!stuck.get()) {
+                task.run();
+            }
+        });
+        cache.getMatch(TOPIC, FULL_BOUNDARY).join();
+        stuck.set(true);
+
+        assertEquals(cache.getMatchAfterRefresh(TOPIC, FULL_BOUNDARY).get(5, TimeUnit.SECONDS), Set.of(existing));
     }
 
     @Test

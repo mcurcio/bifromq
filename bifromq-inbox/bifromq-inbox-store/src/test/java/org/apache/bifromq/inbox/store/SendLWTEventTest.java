@@ -54,7 +54,11 @@ import org.apache.bifromq.type.ClientInfo;
 import org.apache.bifromq.type.Message;
 import com.google.protobuf.ByteString;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -159,6 +163,48 @@ public class SendLWTEventTest extends InboxStoreTest {
         requestSendAndVerify();
 
         verify(eventCollector).report(argThat(e -> e instanceof MsgRetainedError));
+    }
+
+    @Test(groups = "integration")
+    public void sendLWTStoresBeforeDist() {
+        long now = HLC.INST.getPhysical();
+        setupAttachAndDetach(now);
+        List<String> calls = Collections.synchronizedList(new ArrayList<>());
+        when(distClient.pub(anyLong(), anyString(), any(), any())).thenAnswer(invocation -> {
+            calls.add("dist");
+            return CompletableFuture.completedFuture(OK);
+        });
+        when(settingProvider.provide(eq(RetainEnabled), eq(tenantId))).thenReturn(true);
+        when(resourceThrottler.hasResource(anyString(), any())).thenReturn(true);
+        when(retainClient.retain(anyLong(), any(), any(), any(), anyInt(), any()))
+            .thenAnswer(invocation -> CompletableFuture.supplyAsync(() -> {
+                calls.add("stored");
+                return RetainReply.newBuilder().setResult(RetainReply.Result.RETAINED).build();
+            }, CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS)));
+
+        requestSendAndVerify();
+
+        assertEquals(calls, List.of("stored", "dist"));
+        // stamped as all other messages are, otherwise it looks older than them
+        verify(distClient).pub(anyLong(), anyString(), argThat(m -> HLC.INST.getPhysical(m.getTimestamp()) >= now),
+            any());
+    }
+
+    @Test(groups = "integration")
+    public void sendLWTDistWhenStoreDoesNotAnswer() {
+        long now = HLC.INST.getPhysical();
+        setupAttachAndDetach(now);
+        CompletableFuture<RetainReply> stored = new CompletableFuture<>();
+        when(distClient.pub(anyLong(), anyString(), any(), any())).thenAnswer(invocation -> {
+            stored.complete(RetainReply.newBuilder().setResult(RetainReply.Result.ERROR).build());
+            return CompletableFuture.completedFuture(OK);
+        });
+        when(settingProvider.provide(eq(RetainEnabled), eq(tenantId))).thenReturn(true);
+        when(resourceThrottler.hasResource(anyString(), any())).thenReturn(true);
+        when(retainClient.retain(anyLong(), any(), any(), any(), anyInt(), any())).thenReturn(stored);
+
+        // answers only once distributed
+        requestSendAndVerify();
     }
 
     @DataProvider(name = "retainErrorResults")

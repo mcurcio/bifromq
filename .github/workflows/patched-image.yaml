@@ -1,0 +1,76 @@
+name: Patched image
+
+on:
+  pull_request:
+    branches:
+      - 'release-v4.0.x'
+  push:
+    branches:
+      - 'release-v4.0.x'
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository != 'apache/bifromq'
+    name: "Build, test and publish the patched image"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+      - name: Build
+        run: ./mvnw -B -q install -DskipTests -T1C
+      - name: Stage the changed modules
+        id: stage
+        run: |
+          modules=$(patched/stage.sh)
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
+          cat patched/out/PATCHES
+      - name: Test the changed modules
+        run: ./mvnw -B surefire:test -pl '${{ steps.stage.outputs.modules }}' --fail-at-end
+      - name: Build the image
+        id: tag
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bifromq-patched:4.0.1-incubating-$(git rev-parse --short=12 HEAD)"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$SOURCE_URL" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.title=Based on Apache BifroMQ (Incubating) 4.0.1, not an Apache release" \
+            -t "$image" patched
+      - name: Start the image
+        run: |
+          docker run -d --name broker -p 1883:1883 '${{ steps.tag.outputs.image }}'
+          for _ in $(seq 60); do
+            # CONNECT (MQTT 3.1.1, clean session, client id "t", user name "t/t"); 20 02 00 00 accepts it.
+            # The input stays open for a second, or the broker closes before it answers.
+            answer=$({ printf '\x10\x12\x00\x04MQTT\x04\x82\x00\x3c\x00\x01t\x00\x03t/t'; sleep 1; } \
+              | timeout 4 nc 127.0.0.1 1883 | od -An -tx1 | tr -d ' \n' || true)
+            case "$answer" in 20020000) exit 0 ;; esac
+            sleep 2
+          done
+          docker logs broker | tail -50
+          exit 1
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
