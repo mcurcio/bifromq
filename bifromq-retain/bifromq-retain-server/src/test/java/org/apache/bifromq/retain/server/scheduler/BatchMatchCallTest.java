@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
+import com.google.protobuf.ByteString;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -107,6 +108,22 @@ public class BatchMatchCallTest {
             assertEquals(match("a/b").retainMessages(), List.of(MESSAGE));
         }
         verify(client, times(3)).query(eq(FOLLOWER), any());
+    }
+
+    @Test
+    public void tryLaterWhenRangeHasNoLeader() {
+        // only ranges having a leader are in the router: first none has, then the last of three has none
+        for (int i = 0; i < 2; i++) {
+            for (String topicFilter : new String[] {"a/b", "a/+", "a/#", "#"}) {
+                assertEquals(match(topicFilter).result(), MatchReply.Result.TRY_LATER);
+            }
+            router.clear();
+            addRange(1, Boundary.newBuilder().setEndKey(ByteString.copyFromUtf8("g")).build());
+            addRange(2, Boundary.newBuilder().setStartKey(ByteString.copyFromUtf8("g"))
+                .setEndKey(ByteString.copyFromUtf8("m")).build());
+        }
+        verify(client, never()).linearizedQuery(anyString(), any());
+        verify(client, never()).query(anyString(), any());
     }
 
     @SuppressWarnings("unchecked")

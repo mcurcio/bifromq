@@ -22,9 +22,11 @@ package org.apache.bifromq.dist.client;
 import static org.apache.bifromq.base.util.CompletableFutureUtil.unwrap;
 
 import io.reactivex.rxjava3.core.Observable;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.bifromq.base.util.AsyncRetry;
 import org.apache.bifromq.baserpc.client.IRPCClient;
 import org.apache.bifromq.basescheduler.exception.BackPressureException;
 import org.apache.bifromq.dist.client.scheduler.BatchPubCallBuilderFactory;
@@ -34,15 +36,18 @@ import org.apache.bifromq.dist.client.scheduler.PubRequest;
 import org.apache.bifromq.dist.rpc.proto.DistServiceGrpc;
 import org.apache.bifromq.dist.rpc.proto.MatchRequest;
 import org.apache.bifromq.dist.rpc.proto.UnmatchRequest;
+import org.apache.bifromq.sysprops.props.LeaderAbsenceMaxWaitMillis;
 import org.apache.bifromq.type.ClientInfo;
 import org.apache.bifromq.type.Message;
 import org.apache.bifromq.type.RouteMatcher;
 
 @Slf4j
 final class DistClient implements IDistClient {
+    private static final long RETRY_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private final IPubCallScheduler reqScheduler;
     private final IRPCClient rpcClient;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final long retryTimeoutNanos = Duration.ofMillis(LeaderAbsenceMaxWaitMillis.INSTANCE.get()).toNanos();
 
     DistClient(IRPCClient rpcClient) {
         this.rpcClient = rpcClient;
@@ -84,7 +89,16 @@ final class DistClient implements IDistClient {
             .setIncarnation(incarnation)
             .build();
         log.trace("Handling match request:\n{}", request);
-        return rpcClient.invoke(tenantId, null, request, DistServiceGrpc.getMatchMethod())
+        // While the range has no leader, as when the node leading it is restarted, every attempt fails. Adding the same
+        // route again is harmless, so wait for the next leader instead of refusing a subscription nobody may repeat.
+        return AsyncRetry.exec(() -> match(request),
+                (v, e) -> !closed.get() && (v == MatchResult.TRY_LATER || v == MatchResult.ERROR),
+                RETRY_INTERVAL_NANOS, RETRY_INTERVAL_NANOS, retryTimeoutNanos)
+            .exceptionally(e -> MatchResult.TRY_LATER);
+    }
+
+    private CompletableFuture<MatchResult> match(MatchRequest request) {
+        return rpcClient.invoke(request.getTenantId(), null, request, DistServiceGrpc.getMatchMethod())
             .thenApply(v -> switch (v.getResult()) {
                 case OK -> MatchResult.OK;
                 case EXCEED_LIMIT -> MatchResult.EXCEED_LIMIT;

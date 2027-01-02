@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -387,5 +388,27 @@ public class LocalTopicRouterTest extends MockableTest {
             .setReceiverId(removed.getAllValues().get(1))
             .setMatcher(TopicUtil.from(topicFilter))
             .build()).isPresent());
+    }
+
+    @Test
+    public void manyArriveWhileRouteIsPending() {
+        CompletableFuture<MatchResult> pending = new CompletableFuture<>();
+        when(distClient.addRoute(anyLong(), anyString(), any(), anyString(), anyString(), anyInt(), anyLong()))
+            .thenReturn(pending);
+        List<CompletableFuture<MatchResult>> added = new ArrayList<>();
+        for (int i = 0; i < 5000 * TOPIC_FILTER_BUCKET_NUM; i++) {
+            added.add(router.addTopicRoute(i, "tenantId", "topicFilter", 1L, "channelId" + i));
+        }
+        pending.complete(MatchResult.OK);
+        CompletableFuture.allOf(added.toArray(CompletableFuture[]::new)).orTimeout(20, TimeUnit.SECONDS).join();
+        added.forEach(future -> assertEquals(future.join(), MatchResult.OK));
+    }
+
+    @Test
+    public void resultOfFailedAddIsKept() {
+        when(distClient.addRoute(anyLong(), anyString(), any(), anyString(), anyString(), anyInt(), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(MatchResult.TRY_LATER));
+        assertEquals(router.addTopicRoute(1, "tenantId", "topicFilter", 1L, "channelId").join(),
+            MatchResult.TRY_LATER);
     }
 }

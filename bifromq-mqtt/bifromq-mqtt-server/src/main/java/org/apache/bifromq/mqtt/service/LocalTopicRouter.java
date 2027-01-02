@@ -19,6 +19,7 @@
 
 package org.apache.bifromq.mqtt.service;
 
+import static org.apache.bifromq.base.util.CompletableFutureUtil.unwrap;
 import static org.apache.bifromq.mqtt.inbox.util.DelivererKeyUtil.toDelivererKey;
 
 import java.util.Map;
@@ -26,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.BiConsumer;
 import org.apache.bifromq.dist.client.IDistClient;
 import org.apache.bifromq.dist.client.MatchResult;
 import org.apache.bifromq.dist.client.UnmatchResult;
@@ -58,7 +60,7 @@ public class LocalTopicRouter implements ILocalTopicRouter {
                     return createTopicRoute(reqId, k, incarnation, channelId);
                 } else {
                     CompletableFuture<LocalRoutes> updated = new CompletableFuture<>();
-                    v.whenComplete((routeList, e) -> {
+                    whenDone(v, (routeList, e) -> {
                         if (e instanceof RemoveRouteException) {
                             // the last subscriber left while this one was arriving, so the route it needs is gone now
                             createTopicRoute(reqId, k, incarnation, channelId).whenComplete((created, t) -> {
@@ -79,7 +81,7 @@ public class LocalTopicRouter implements ILocalTopicRouter {
                 }
             });
         return toReturn
-            .handle((routeList, e) -> {
+            .handle(unwrap((routeList, e) -> {
                 if (e != null) {
                     routeMap.remove(new TopicFilter(tenantId, topicFilter, bucketId), toReturn);
                     if (e instanceof AddRouteException) {
@@ -89,7 +91,7 @@ public class LocalTopicRouter implements ILocalTopicRouter {
                 } else {
                     return MatchResult.OK;
                 }
-            });
+            }));
     }
 
     @Override
@@ -103,7 +105,7 @@ public class LocalTopicRouter implements ILocalTopicRouter {
         CompletableFuture<LocalRoutes> toReturn =
             routeMap.computeIfPresent(new TopicFilter(tenantId, topicFilter, bucketId), (k, v) -> {
                 CompletableFuture<LocalRoutes> updated = new CompletableFuture<>();
-                v.whenComplete((localRoutes, e) -> {
+                whenDone(v, (localRoutes, e) -> {
                     if (e != null) {
                         updated.completeExceptionally(e);
                     } else {
@@ -161,20 +163,36 @@ public class LocalTopicRouter implements ILocalTopicRouter {
                                                             long incarnation,
                                                             String channelId) {
         LocalRoutes localRoutes = new LocalRoutes(key.bucketId);
-        return distClient.addRoute(reqId,
+        // sessions share this future, so one of them cancelling must not reach the call they all wait for
+        CompletableFuture<LocalRoutes> onDone = new CompletableFuture<>();
+        distClient.addRoute(reqId,
                 key.tenantId,
                 TopicUtil.from(key.topicFilter),
                 localRoutes.localReceiverId(),
                 toDelivererKey(key.tenantId, localRoutes.localReceiverId(), serverId),
                 0,
                 localRoutes.incarnation())
-            .thenApply(matchResult -> {
-                if (matchResult == MatchResult.OK) {
+            .whenComplete((matchResult, e) -> {
+                if (e != null) {
+                    onDone.completeExceptionally(e);
+                } else if (matchResult == MatchResult.OK) {
                     localRoutes.routesInfo.put(channelId, incarnation);
-                    return localRoutes;
+                    onDone.complete(localRoutes);
+                } else {
+                    onDone.completeExceptionally(new AddRouteException(matchResult));
                 }
-                throw new AddRouteException(matchResult);
             });
+        return onDone;
+    }
+
+    // Each change to a route waits for the one before it. Completing a long queue of them on one thread would nest a
+    // call per waiting session and overflow the stack, so a change that has to wait runs on its own.
+    private static <T> void whenDone(CompletableFuture<T> previous, BiConsumer<T, Throwable> action) {
+        if (previous.isDone()) {
+            previous.whenComplete(action);
+        } else {
+            previous.whenCompleteAsync(action);
+        }
     }
 
     private int topicFilterBucketId(String key) {
