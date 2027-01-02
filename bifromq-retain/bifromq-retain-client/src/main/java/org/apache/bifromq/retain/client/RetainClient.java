@@ -23,8 +23,8 @@ import static org.apache.bifromq.metrics.TenantMetric.MqttIngressRetainBytes;
 import static org.apache.bifromq.metrics.TenantMetric.MqttRetainMatchCount;
 import static org.apache.bifromq.metrics.TenantMetric.MqttRetainedBytes;
 
-import org.apache.bifromq.basehlc.HLC;
 import org.apache.bifromq.base.util.AsyncRetry;
+import org.apache.bifromq.basehlc.HLC;
 import org.apache.bifromq.baserpc.client.IRPCClient;
 import org.apache.bifromq.metrics.ITenantMeter;
 import org.apache.bifromq.retain.rpc.proto.ExpireAllReply;
@@ -47,6 +47,7 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 final class RetainClient implements IRetainClient {
+    private static final long RETRY_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private final IRPCClient rpcClient;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final long retryTimeoutNanos = Duration.ofMillis(LeaderAbsenceMaxWaitMillis.INSTANCE.get()).toNanos();
@@ -83,7 +84,7 @@ final class RetainClient implements IRetainClient {
                         return tryLater(request);
                     }),
                 (v, e) -> !closed.get() && v != null && v.getResult() == MatchReply.Result.TRY_LATER,
-                retryTimeoutNanos / 32, retryTimeoutNanos)
+                RETRY_INTERVAL_NANOS, RETRY_INTERVAL_NANOS, retryTimeoutNanos)
             .exceptionally(e -> tryLater(request));
     }
 

@@ -112,12 +112,15 @@ public class BatchMatchCallTest {
 
     @Test
     public void tryLaterWhenRangeHasNoLeader() {
-        // only ranges having a leader are in the router: first none has, then one of two
+        // only ranges having a leader are in the router: first none has, then the last of three has none
         for (int i = 0; i < 2; i++) {
             for (String topicFilter : new String[] {"a/b", "a/+", "a/#", "#"}) {
                 assertEquals(match(topicFilter).result(), MatchReply.Result.TRY_LATER);
             }
-            addRange(1, FULL_BOUNDARY.toBuilder().setEndKey(ByteString.copyFromUtf8("m")).build());
+            router.clear();
+            addRange(1, Boundary.newBuilder().setEndKey(ByteString.copyFromUtf8("g")).build());
+            addRange(2, Boundary.newBuilder().setStartKey(ByteString.copyFromUtf8("g"))
+                .setEndKey(ByteString.copyFromUtf8("m")).build());
         }
         verify(client, never()).linearizedQuery(anyString(), any());
         verify(client, never()).query(anyString(), any());

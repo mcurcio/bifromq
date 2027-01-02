@@ -122,4 +122,16 @@ public class AsyncRetryTest {
 
         assertEquals(attempts.get(), 1);
     }
+
+    @Test
+    public void testBackoffIsCapped() {
+        AtomicInteger counter = new AtomicInteger(0);
+        CompletableFuture<String> resultFuture = AsyncRetry.exec(() -> {
+            counter.incrementAndGet();
+            return CompletableFuture.completedFuture("fail");
+        }, (result, e) -> true, 50_000_000L, 50_000_000L, 1_000_000_000L);
+        assertThrows(resultFuture::join);
+        // 20 delays of 50 ms; growing delays would allow 5 attempts
+        assertEquals(counter.get(), 20);
+    }
 }

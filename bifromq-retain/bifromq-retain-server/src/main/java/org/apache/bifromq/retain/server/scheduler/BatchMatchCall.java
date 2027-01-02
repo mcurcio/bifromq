@@ -50,7 +50,6 @@ import org.apache.bifromq.basekv.proto.Boundary;
 import org.apache.bifromq.basekv.store.proto.KVRangeROReply;
 import org.apache.bifromq.basekv.store.proto.KVRangeRORequest;
 import org.apache.bifromq.basekv.store.proto.ROCoProcInput;
-import org.apache.bifromq.baserpc.client.exception.ServerNotFoundException;
 import org.apache.bifromq.basescheduler.IBatchCall;
 import org.apache.bifromq.basescheduler.ICallTask;
 import org.apache.bifromq.plugin.settingprovider.ISettingProvider;
@@ -114,7 +113,7 @@ class BatchMatchCall implements IBatchCall<MatchRetainedRequest, MatchRetainedRe
         long now = HLC.INST.getPhysical();
         long reqId = System.nanoTime();
         NavigableMap<Boundary, KVRangeSetting> effectiveRouter = retainStoreClient.latestEffectiveRouter();
-        if (!isValidSplitSet(effectiveRouter.keySet())) {
+        if (!isValidSplitSet(effectiveRouter.keySet()) || effectiveRouter.lastKey().hasEndKey()) {
             // some range has no leader now, so its messages would be missing from the result without notice
             ICallTask<MatchRetainedRequest, MatchRetainedResult, MatchCallBatcherKey> task;
             while ((task = tasks.poll()) != null) {
@@ -142,9 +141,8 @@ class BatchMatchCall implements IBatchCall<MatchRetainedRequest, MatchRetainedRe
             .handle(unwrap((v, e) -> {
                 ICallTask<MatchRetainedRequest, MatchRetainedResult, MatchCallBatcherKey> task;
                 if (e != null) {
-                    if (e instanceof ServerNotFoundException
-                        || e instanceof TryLaterException
-                        || e instanceof BadVersionException) {
+                    // nothing has been delivered yet, so the lookup can be repeated
+                    if (!(e instanceof BadRequestException)) {
                         while ((task = tasks.poll()) != null) {
                             task.resultPromise()
                                 .complete(

@@ -84,11 +84,11 @@ public class DistClientTest {
     }
 
     @Test
-    public void cancellingOneCallerDoesNotStopTheRetry() throws Exception {
-        answer(reply(MatchReply.Result.TRY_LATER), reply(MatchReply.Result.OK));
-        CompletableFuture<MatchResult> result = addRoute();
-        result.thenApply(r -> r).cancel(true);
-        assertEquals(result.get(10, TimeUnit.SECONDS), MatchResult.OK);
+    public void cancellingStopsTheRetry() throws Exception {
+        answer(reply(MatchReply.Result.TRY_LATER));
+        addRoute().thenApply(r -> r).cancel(true);
+        Thread.sleep(1500);
+        verifyAttempts(1);
     }
 
     private CompletableFuture<MatchResult> addRoute() {

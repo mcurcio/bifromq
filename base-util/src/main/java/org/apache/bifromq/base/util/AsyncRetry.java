@@ -81,7 +81,29 @@ public class AsyncRetry {
                                                 BiPredicate<T, Throwable> retryPredicate,
                                                 long initialBackoffNanos,
                                                 long maxDelayNanos) {
-        if (initialBackoffNanos < 0 || maxDelayNanos < 0 || initialBackoffNanos > maxDelayNanos) {
+        return exec(taskSupplier, retryPredicate, initialBackoffNanos, maxDelayNanos, maxDelayNanos);
+    }
+
+    /**
+     * Same as {@link #exec(Supplier, BiPredicate, long, long)}, with the delay between two retries not growing above
+     * {@code maxBackoffNanos}.
+     *
+     * @param taskSupplier        A supplier that returns a CompletableFuture representing the asynchronous task.
+     * @param retryPredicate      A predicate to test whether the task's result should be retried.
+     * @param initialBackoffNanos The initial delay (in nanoseconds) for retrying. 0 means no retry.
+     * @param maxBackoffNanos     The maximum delay (in nanoseconds) between two retries.
+     * @param maxDelayNanos       The maximum allowed accumulated delay (in nanoseconds) before timing out.
+     * @param <T>                 The type of the task result.
+     * @return A CompletableFuture that completes with the task result if successful, or exceptionally with a
+     * TimeoutException if max delay is exceeded.
+     */
+    public static <T> CompletableFuture<T> exec(Supplier<CompletableFuture<T>> taskSupplier,
+                                                BiPredicate<T, Throwable> retryPredicate,
+                                                long initialBackoffNanos,
+                                                long maxBackoffNanos,
+                                                long maxDelayNanos) {
+        if (initialBackoffNanos < 0 || maxDelayNanos < 0 || initialBackoffNanos > maxDelayNanos
+            || initialBackoffNanos > maxBackoffNanos) {
             throw new IllegalArgumentException("Invalid backoff/timeout settings");
         }
 
@@ -90,7 +112,8 @@ public class AsyncRetry {
         CancellableRetryFuture<T> onDone = new CancellableRetryFuture<>(current, cancelled);
 
         // kick off
-        execLoop(taskSupplier, retryPredicate, initialBackoffNanos, maxDelayNanos, 0, 0L, current, cancelled, onDone);
+        execLoop(taskSupplier, retryPredicate, initialBackoffNanos, maxBackoffNanos, maxDelayNanos, 0, 0L,
+            current, cancelled, onDone);
 
         return CascadeCancelCompletableFuture.fromRoot(onDone);
     }
@@ -98,6 +121,7 @@ public class AsyncRetry {
     private static <T> void execLoop(Supplier<CompletableFuture<T>> taskSupplier,
                                      BiPredicate<T, Throwable> retryPredicate,
                                      long initialBackoffNanos,
+                                     long maxBackoffNanos,
                                      long maxDelayNanos,
                                      int retryCount,
                                      long delayNanosSoFar,
@@ -150,7 +174,8 @@ public class AsyncRetry {
             }
 
             // compute next delay (exponential, capped by remaining budget)
-            long delay = initialBackoffNanos * (1L << Math.min(retryCount, 30)); // guard overflow
+            long delay = Math.min(maxBackoffNanos,
+                initialBackoffNanos * (1L << Math.min(retryCount, 30))); // guard overflow
             long remaining = maxDelayNanos - delayNanosSoFar;
             if (delay > remaining) {
                 delay = remaining;
@@ -162,7 +187,7 @@ public class AsyncRetry {
             Executor delayExecutor = CompletableFuture.delayedExecutor(delay, TimeUnit.NANOSECONDS);
             CompletableFuture.runAsync(() -> execLoop(
                 taskSupplier, retryPredicate,
-                initialBackoffNanos, maxDelayNanos,
+                initialBackoffNanos, maxBackoffNanos, maxDelayNanos,
                 retryCount + 1, nextDelaySoFar,
                 current, cancelled, onDone
             ), delayExecutor);

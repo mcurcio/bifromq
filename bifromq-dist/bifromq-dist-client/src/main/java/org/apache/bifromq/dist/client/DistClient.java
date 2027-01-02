@@ -43,6 +43,7 @@ import org.apache.bifromq.type.RouteMatcher;
 
 @Slf4j
 final class DistClient implements IDistClient {
+    private static final long RETRY_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private final IPubCallScheduler reqScheduler;
     private final IRPCClient rpcClient;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -90,13 +91,10 @@ final class DistClient implements IDistClient {
         log.trace("Handling match request:\n{}", request);
         // While the range has no leader, as when the node leading it is restarted, every attempt fails. Adding the same
         // route again is harmless, so wait for the next leader instead of refusing a subscription nobody may repeat.
-        // The result is a plain future: callers share it, and one of them cancelling must not stop the retry.
-        CompletableFuture<MatchResult> onDone = new CompletableFuture<>();
-        AsyncRetry.exec(() -> match(request),
+        return AsyncRetry.exec(() -> match(request),
                 (v, e) -> !closed.get() && (v == MatchResult.TRY_LATER || v == MatchResult.ERROR),
-                retryTimeoutNanos / 32, retryTimeoutNanos)
-            .whenComplete((v, e) -> onDone.complete(e == null ? v : MatchResult.TRY_LATER));
-        return onDone;
+                RETRY_INTERVAL_NANOS, RETRY_INTERVAL_NANOS, retryTimeoutNanos)
+            .exceptionally(e -> MatchResult.TRY_LATER);
     }
 
     private CompletableFuture<MatchResult> match(MatchRequest request) {
