@@ -24,6 +24,7 @@ import static org.apache.bifromq.metrics.TenantMetric.MqttRetainMatchCount;
 import static org.apache.bifromq.metrics.TenantMetric.MqttRetainedBytes;
 
 import org.apache.bifromq.basehlc.HLC;
+import org.apache.bifromq.base.util.AsyncRetry;
 import org.apache.bifromq.baserpc.client.IRPCClient;
 import org.apache.bifromq.metrics.ITenantMeter;
 import org.apache.bifromq.retain.rpc.proto.ExpireAllReply;
@@ -33,11 +34,13 @@ import org.apache.bifromq.retain.rpc.proto.MatchRequest;
 import org.apache.bifromq.retain.rpc.proto.RetainReply;
 import org.apache.bifromq.retain.rpc.proto.RetainRequest;
 import org.apache.bifromq.retain.rpc.proto.RetainServiceGrpc;
+import org.apache.bifromq.sysprops.props.LeaderAbsenceMaxWaitMillis;
 import org.apache.bifromq.type.ClientInfo;
 import org.apache.bifromq.type.Message;
 import org.apache.bifromq.type.QoS;
 import com.google.protobuf.ByteString;
 import io.reactivex.rxjava3.core.Observable;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
@@ -46,6 +49,7 @@ import lombok.extern.slf4j.Slf4j;
 final class RetainClient implements IRetainClient {
     private final IRPCClient rpcClient;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final long retryTimeoutNanos = Duration.ofMillis(LeaderAbsenceMaxWaitMillis.INSTANCE.get()).toNanos();
 
     RetainClient(IRPCClient rpcClient) {
         this.rpcClient = rpcClient;
@@ -70,14 +74,24 @@ final class RetainClient implements IRetainClient {
     public CompletableFuture<MatchReply> match(MatchRequest request) {
         ITenantMeter tenantMeter = ITenantMeter.get(request.getTenantId());
         tenantMeter.recordCount(MqttRetainMatchCount);
-        return rpcClient.invoke(request.getTenantId(), null, request, RetainServiceGrpc.getMatchMethod())
-            .exceptionally(e -> {
-                log.debug("Failed to match", e);
-                return MatchReply.newBuilder()
-                    .setReqId(request.getReqId())
-                    .setResult(MatchReply.Result.ERROR)
-                    .build();
-            });
+        // While the range has no leader, as when the node leading it is restarted, nothing can be read: wait for the next
+        // leader. ERROR is not retried, since some of the messages may have been delivered already.
+        return AsyncRetry.exec(
+                () -> rpcClient.invoke(request.getTenantId(), null, request, RetainServiceGrpc.getMatchMethod())
+                    .exceptionally(e -> {
+                        log.debug("Failed to match", e);
+                        return tryLater(request);
+                    }),
+                (v, e) -> !closed.get() && v != null && v.getResult() == MatchReply.Result.TRY_LATER,
+                retryTimeoutNanos / 32, retryTimeoutNanos)
+            .exceptionally(e -> tryLater(request));
+    }
+
+    private static MatchReply tryLater(MatchRequest request) {
+        return MatchReply.newBuilder()
+            .setReqId(request.getReqId())
+            .setResult(MatchReply.Result.TRY_LATER)
+            .build();
     }
 
     @Override

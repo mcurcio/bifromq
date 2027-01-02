@@ -20,6 +20,7 @@
 package org.apache.bifromq.retain.server.scheduler;
 
 import static org.apache.bifromq.base.util.CompletableFutureUtil.unwrap;
+import static org.apache.bifromq.basekv.utils.BoundaryUtil.isValidSplitSet;
 import static org.apache.bifromq.retain.rpc.proto.MatchReply.Result.OK;
 import static org.apache.bifromq.retain.server.scheduler.BatchMatchCallHelper.parallelMatch;
 import static org.apache.bifromq.retain.server.scheduler.BatchMatchCallHelper.serialMatch;
@@ -113,6 +114,15 @@ class BatchMatchCall implements IBatchCall<MatchRetainedRequest, MatchRetainedRe
         long now = HLC.INST.getPhysical();
         long reqId = System.nanoTime();
         NavigableMap<Boundary, KVRangeSetting> effectiveRouter = retainStoreClient.latestEffectiveRouter();
+        if (!isValidSplitSet(effectiveRouter.keySet())) {
+            // some range has no leader now, so its messages would be missing from the result without notice
+            ICallTask<MatchRetainedRequest, MatchRetainedResult, MatchCallBatcherKey> task;
+            while ((task = tasks.poll()) != null) {
+                task.resultPromise()
+                    .complete(new MatchRetainedResult(MatchReply.Result.TRY_LATER, Collections.emptyList()));
+            }
+            return CompletableFuture.completedFuture(null);
+        }
 
         Map<KVRangeSetting, Set<String>> parallelMatches =
             rangeLookup(batcherKey.tenantId(), nonWildcardTopicFilters, effectiveRouter);
